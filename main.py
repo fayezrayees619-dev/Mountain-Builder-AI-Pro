@@ -1,46 +1,108 @@
 import os
 from datetime import datetime, timezone
-from fastapi import FastAPI
+
+import psycopg
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is missing. Add the Neon connection string in Render Environment Variables.")
 
 app = FastAPI(title="Mountain Builder AI Pro")
 
-STATE = {
-    "status": "waiting_for_free_gpu",
-    "videos_per_day": 2,
-    "duration_minutes": "1-2",
-    "resolution": "720p",
-    "format": "9:16",
-    "paid_services_allowed": False,
-    "jobs": []
-}
 
 class Job(BaseModel):
-    title: str
-    location: str = "Mountain"
-    concept: str = "Build a shelter from start to finish"
+    title: str = Field(min_length=1, max_length=180)
+    location: str = Field(default="Mountain", max_length=120)
+    concept: str = Field(default="Build a shelter from start to finish", max_length=500)
+
+
+def get_connection():
+    return psycopg.connect(DATABASE_URL, connect_timeout=15)
+
+
+@app.on_event("startup")
+def initialize_database():
+    with get_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS jobs (
+                id BIGSERIAL PRIMARY KEY,
+                title VARCHAR(180) NOT NULL,
+                location VARCHAR(120) NOT NULL DEFAULT 'Mountain',
+                concept VARCHAR(500) NOT NULL DEFAULT 'Build a shelter from start to finish',
+                status VARCHAR(80) NOT NULL DEFAULT 'queued_waiting_for_video_engine',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        conn.commit()
+
 
 @app.get("/health")
 def health():
-    return {"ok": True, "app": "Mountain Builder AI Pro"}
+    try:
+        with get_connection() as conn:
+            conn.execute("SELECT 1")
+        return {"ok": True, "app": "Mountain Builder AI Pro", "database": "connected"}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Database connection failed") from exc
+
 
 @app.get("/api/status")
 def status():
-    return STATE
+    try:
+        with get_connection() as conn:
+            rows = conn.execute("""
+                SELECT id, title, location, concept, status, created_at
+                FROM jobs
+                ORDER BY created_at DESC, id DESC
+            """).fetchall()
+        jobs = [
+            {
+                "id": row[0],
+                "title": row[1],
+                "location": row[2],
+                "concept": row[3],
+                "status": row[4],
+                "created_at": row[5].astimezone(timezone.utc).isoformat()
+            }
+            for row in rows
+        ]
+        return {
+            "status": "waiting_for_free_gpu",
+            "videos_per_day": 2,
+            "duration_minutes": "1-2",
+            "resolution": "720p",
+            "format": "9:16",
+            "paid_services_allowed": False,
+            "database": "connected",
+            "jobs": jobs
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Could not read jobs from database") from exc
+
 
 @app.post("/api/jobs")
 def add_job(job: Job):
-    item = {
-        "id": len(STATE["jobs"]) + 1,
-        "title": job.title,
-        "location": job.location,
-        "concept": job.concept,
-        "status": "queued_waiting_for_video_engine",
-        "created_at": datetime.now(timezone.utc).isoformat()
-    }
-    STATE["jobs"].append(item)
-    return item
+    try:
+        with get_connection() as conn:
+            row = conn.execute("""
+                INSERT INTO jobs (title, location, concept)
+                VALUES (%s, %s, %s)
+                RETURNING id, title, location, concept, status, created_at
+            """, (job.title.strip(), job.location.strip(), job.concept.strip())).fetchone()
+        return {
+            "id": row[0],
+            "title": row[1],
+            "location": row[2],
+            "concept": row[3],
+            "status": row[4],
+            "created_at": row[5].astimezone(timezone.utc).isoformat()
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Could not save project to database") from exc
+
 
 HTML = """<!doctype html>
 <html lang="fa" dir="rtl">
@@ -56,22 +118,50 @@ input{background:#101820;color:white;width:95%}button{background:#287a58;color:w
 li{padding:8px;border-bottom:1px solid #344954}
 </style></head>
 <body><main>
-<h1>Mountain Builder AI Pro</h1><p class="muted">داشبورد آنلاین — نسخه آغازین رایگان</p>
+<h1>Mountain Builder AI Pro</h1><p class="muted">داشبورد آنلاین — نسخه متصل به دیتابیس Neon</p>
 <div class="card"><span class="pill">مرکز مدیریت فعال است</span><h3>وضعیت تولید</h3>
 <p id="status">در حال بررسی...</p><p class="muted">هدف: روزانه ۲ ویدیو | ۱ تا ۲ دقیقه | 720p | عمودی 9:16</p>
-<p class="muted">وقتی موتور رایگان GPU وصل نباشد، کارها فقط در صف انتظار قرار می‌گیرند.</p></div>
+<p class="muted">وقتی موتور رایگان GPU وصل نباشد، کارها در صف انتظار می‌مانند. این نسخه هنوز ویدیو تولید نمی‌کند.</p></div>
 <div class="card"><h3>افزودن پروژه به صف</h3>
-<input id="title" placeholder="عنوان پروژه، مثلاً پناهگاه کوهستانی">
-<input id="location" placeholder="محل، مثلاً جنگل برفی">
+<input id="title" maxlength="180" placeholder="عنوان پروژه، مثلاً پناهگاه کوهستانی">
+<input id="location" maxlength="120" placeholder="محل، مثلاً جنگل برفی">
 <button onclick="addJob()">افزودن به صف</button><p id="msg" class="muted"></p></div>
-<div class="card"><h3>پروژه‌های این نشست</h3><ul id="jobs"><li>هنوز پروژه‌ای اضافه نشده است.</li></ul></div>
-<p class="muted">نسخه آزمایشی: فعلاً ویدیو تولید نمی‌کند و صف با راه‌اندازی مجدد سرویس پاک می‌شود.</p>
+<div class="card"><h3>پروژه‌های ذخیره‌شده</h3><ul id="jobs"><li>در حال بارگذاری...</li></ul></div>
+<p class="muted">اطلاعات پروژه‌ها در دیتابیس Neon ذخیره می‌شوند و با راه‌اندازی مجدد Render نباید پاک شوند.</p>
 </main>
 <script>
-async function refresh(){try{let r=await fetch('/api/status');let d=await r.json();document.getElementById('status').textContent='در انتظار اتصال موتور تولید رایگان (GPU)';document.getElementById('jobs').innerHTML=d.jobs.length?d.jobs.map(j=>'<li>'+j.title+' — '+j.location+' — در صف انتظار</li>').join(''):'<li>هنوز پروژه‌ای اضافه نشده است.</li>';}catch(e){document.getElementById('status').textContent='اتصال به سرور برقرار نشد.'}}
-async function addJob(){let title=document.getElementById('title').value.trim();let location=document.getElementById('location').value.trim()||'Mountain';if(!title){document.getElementById('msg').textContent='لطفاً عنوان پروژه را بنویس.';return;}let r=await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,location})});if(r.ok){document.getElementById('msg').textContent='پروژه به صف این نشست اضافه شد.';document.getElementById('title').value='';refresh();}}
-refresh();setInterval(refresh,10000);
+async function refresh(){
+  try{
+    const r=await fetch('/api/status');
+    if(!r.ok) throw new Error('status');
+    const d=await r.json();
+    document.getElementById('status').textContent='دیتابیس وصل است؛ در انتظار اتصال موتور تولید رایگان (GPU)';
+    const list=document.getElementById('jobs');
+    list.replaceChildren();
+    if(!d.jobs.length){const li=document.createElement('li');li.textContent='هنوز پروژه‌ای اضافه نشده است.';list.appendChild(li);}
+    for(const j of d.jobs){
+      const li=document.createElement('li');
+      li.textContent=j.title+' — '+j.location+' — در صف انتظار';
+      list.appendChild(li);
+    }
+  }catch(e){document.getElementById('status').textContent='اتصال به سرور یا دیتابیس برقرار نشد.';}
+}
+async function addJob(){
+  const title=document.getElementById('title').value.trim();
+  const location=document.getElementById('location').value.trim()||'Mountain';
+  const msg=document.getElementById('msg');
+  if(!title){msg.textContent='لطفاً عنوان پروژه را بنویس.';return;}
+  try{
+    const r=await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,location})});
+    if(!r.ok) throw new Error('save');
+    msg.textContent='پروژه در دیتابیس ذخیره شد.';
+    document.getElementById('title').value='';
+    await refresh();
+  }catch(e){msg.textContent='ذخیره انجام نشد؛ اتصال دیتابیس را بررسی کن.';}
+}
+refresh();setInterval(refresh,15000);
 </script></body></html>"""
+
 
 @app.get("/", response_class=HTMLResponse)
 def home():
